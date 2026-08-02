@@ -11615,7 +11615,8 @@ end;
 getgenv().elisium = {
     silent_aim = {
         enable = false,
-        method = "glue",
+        method = "raycast",
+        glue_distance = 60,
         visualize = false,
         visualize_color = Color3.fromRGB(120, 81, 166),
         closest_part = false,
@@ -11644,6 +11645,8 @@ getgenv().elisium = {
         ffa_mode = false,
         priority = "closest",
         priority_player = "",
+        glue = true,
+        glue_distance = 60,
         prediction = true,
         prediction_amount = 1,
         indicator = false,
@@ -21612,7 +21615,7 @@ local old_gun_start_shooting = gun.StartShooting; gun.StartShooting = function(c
 
     local shoot_result = table.pack(old_gun_start_shooting(controller, is_empty, debounce));
     local silent_aim_shot = ELI.silent_aim.enable
-        and ELI.silent_aim.method ~= "raycast"
+        and ELI.silent_aim.method == "glue"
         and math.random(1, 100) <= ELI.silent_aim.hit_chance;
 
     if silent_aim_shot then
@@ -21987,13 +21990,29 @@ local legit_tab = Tabs.Main; do
             });
 
             silentaim_tab:AddDropdown('silent_aim_method', {
-                Values = {'glue', 'raycast'},
+                Values = {'raycast', 'glue'},
                 Default = 1,
                 Multi = false,
                 Text = 'method',
-                Tooltip = 'glue is server sided and needs sethiddenproperty; raycast is client side only',
+                Tooltip = 'glue is server sided, needs sethiddenproperty, and holds your character onto the target; raycast is client side only',
                 Callback = function(v)
                     ELI.silent_aim.method = v;
+                    if Options and Options.silent_aim_glue_distance then
+                        Options.silent_aim_glue_distance:SetVisible(v == 'glue');
+                    end;
+                end
+            });
+
+            silentaim_tab:AddSlider('silent_aim_glue_distance', {
+                Text = 'glue distance',
+                Default = 60,
+                Min = 10,
+                Max = 300,
+                Rounding = 0,
+                Visible = false,
+                Tooltip = 'stop gluing past this range; the further away the target is, the further their turning throws you',
+                Callback = function(v)
+                    ELI.silent_aim.glue_distance = v;
                 end
             });
 
@@ -22957,10 +22976,34 @@ do
         return self.boundRoot ~= nil;
     end;
 
-    function GlueService:AttachToPlayer(player)
+    -- The server rebuilds our position as the connected part's CFrame times our
+    -- offset from it, so the offset is swung around by whatever that part does.
+    -- Players rotate with their camera, so at range a normal turn throws the
+    -- replicated position hundreds of studs across the map, which reads as being
+    -- out of bounds or falling. maxDistance keeps the offset short enough that a
+    -- full spin cannot move us far.
+    function GlueService:AttachToPlayer(player, maxDistance)
+        -- Auto escape parks the root in the void on purpose; gluing on top of it
+        -- fights it over the same replication path.
+        if elisium_state.autoEscapeActive then
+            self:Detach();
+            return false;
+        end;
+
         local character = player and player.Character;
-        local root = character and character:FindFirstChild("HumanoidRootPart");
-        return self:Attach(root);
+        local part = character and character:FindFirstChild("HumanoidRootPart");
+        local root = runtime_cache.root;
+        if not part or not root or not root.Parent then
+            self:Detach();
+            return false;
+        end;
+
+        if maxDistance and (part.Position - root.Position).Magnitude > maxDistance then
+            self:Detach();
+            return false;
+        end;
+
+        return self:Attach(part);
     end;
 
     function GlueService:Detach()
@@ -23094,7 +23137,7 @@ do
             return;
         end;
 
-        if not ELI.silent_aim.enable or ELI.silent_aim.method == "raycast" then
+        if not ELI.silent_aim.enable or ELI.silent_aim.method ~= "glue" then
             return release();
         end;
 
@@ -23103,7 +23146,7 @@ do
             return release();
         end;
 
-        GlueService:AttachToPlayer(target);
+        GlueService:AttachToPlayer(target, ELI.silent_aim.glue_distance);
     end)));
 
     trove:Add(release);
@@ -23240,11 +23283,11 @@ do
     -- connection is kept alive for as long as a target is held and dropped the
     -- moment the target goes away.
     function RagebotService:Glue(target)
-        if not target then
+        if not target or not ELI.ragebot.glue then
             return self:Unglue();
         end;
 
-        if not GlueService:AttachToPlayer(target) then
+        if not GlueService:AttachToPlayer(target, ELI.ragebot.glue_distance) then
             self.glueTarget = nil;
             return false;
         end;
@@ -24033,6 +24076,33 @@ local ragebot_tab = Tabs.Sections.combat_ragebot do
             else
                 RagebotService:Stop();
             end;
+        end
+    });
+
+    ragebot_tab:AddToggle('ragebot_glue', {
+        Text = 'glue connection',
+        Default = true,
+        Tooltip = 'required for server sided hits; turn off to shoot without holding onto the target',
+        Callback = function(v)
+            ELI.ragebot.glue = v;
+            if not v then
+                RagebotService:Unglue();
+            end;
+            if Options and Options.ragebot_glue_distance then
+                Options.ragebot_glue_distance:SetVisible(v);
+            end;
+        end
+    });
+
+    ragebot_tab:AddSlider('ragebot_glue_distance', {
+        Text = 'glue distance',
+        Default = 60,
+        Min = 10,
+        Max = 300,
+        Rounding = 0,
+        Tooltip = 'stop gluing past this range; the further away the target is, the further their turning throws you',
+        Callback = function(v)
+            ELI.ragebot.glue_distance = v;
         end
     });
 
