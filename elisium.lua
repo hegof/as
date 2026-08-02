@@ -11615,7 +11615,7 @@ end;
 getgenv().elisium = {
     silent_aim = {
         enable = false,
-        method = "raycast",
+        method = "glue",
         visualize = false,
         visualize_color = Color3.fromRGB(120, 81, 166),
         closest_part = false,
@@ -11644,14 +11644,8 @@ getgenv().elisium = {
         ffa_mode = false,
         priority = "closest",
         priority_player = "",
-        x = 0,
-        y = 2,
-        z = 0,
         prediction = true,
         prediction_amount = 1,
-        void_spam = false,
-        void_hide_time = 0.01,
-        void_attack_time = 0.1,
         indicator = false,
         indicator_follow = false,
         indicator_prefix = "elisium.lol",
@@ -21618,7 +21612,7 @@ local old_gun_start_shooting = gun.StartShooting; gun.StartShooting = function(c
 
     local shoot_result = table.pack(old_gun_start_shooting(controller, is_empty, debounce));
     local silent_aim_shot = ELI.silent_aim.enable
-        and ELI.silent_aim.method == "native"
+        and ELI.silent_aim.method ~= "raycast"
         and math.random(1, 100) <= ELI.silent_aim.hit_chance;
 
     if silent_aim_shot then
@@ -21647,6 +21641,12 @@ local old_gun_start_shooting = gun.StartShooting; gun.StartShooting = function(c
                 return;
             end;
 
+            -- Slingshot rounds are simulated as projectiles by the server, so
+            -- the glue payload has nothing to register against.
+            if controller.Name == "Slingshot" then
+                return;
+            end;
+
             local shoot_pos = camera.CFrame.Position;
             local aim_pos = aim_part.Position;
             if typeof(shoot_pos) ~= "Vector3" or typeof(aim_pos) ~= "Vector3" then
@@ -21660,14 +21660,16 @@ local old_gun_start_shooting = gun.StartShooting; gun.StartShooting = function(c
                 elisium_state.silentPathT = tick();
             end;
 
-            if ProjectileAimService:ApplyCameraData(
-                cam_data,
-                shoot_pos,
-                aim_part,
-                aim_pos,
-                controller.Name == "Slingshot",
-                viewmodel_muzzle_world()
-            ) then
+            -- Make sure the connection is live for this exact frame rather than
+            -- trusting the heartbeat that maintains it, then overwrite the
+            -- outgoing camera data with the glue payload.
+            local glue = elisium_state.GlueService;
+            if not ELI.ragebot.enable and glue then
+                glue:AttachToPlayer(target);
+            end;
+
+            local hitscan = elisium_state.HitscanService;
+            if hitscan and hitscan:Apply(cam_data, aim_part) then
                 shoot_result[4] = true;
             end;
         end);
@@ -21985,10 +21987,11 @@ local legit_tab = Tabs.Main; do
             });
 
             silentaim_tab:AddDropdown('silent_aim_method', {
-                Values = {'raycast', 'native'},
+                Values = {'glue', 'raycast'},
                 Default = 1,
                 Multi = false,
                 Text = 'method',
+                Tooltip = 'glue is server sided and needs sethiddenproperty; raycast is client side only',
                 Callback = function(v)
                     ELI.silent_aim.method = v;
                 end
@@ -22870,604 +22873,241 @@ do
     PredictionService:Init();
 end;
 
-local VOID_SPAM_OFFSET = Vector3.new(
-    249548593482502345,
-    32495872349574,
-    2394857239485792384
-);
-local DesyncService = {}
+-- glue connection (basepart / hookmetamethod release).
+-- Standing on a part makes the client replicate the local root relative to that
+-- part, the same way a weld would. The checks that decide whether the connection
+-- is allowed (mass, anchoring, existing links) only run on the client, so writing
+-- PhysicsRepRootPart by hand connects us to anything we point at and the server
+-- accepts the resulting pose. The client recomputes what it thinks it is standing
+-- on every frame, so the property has to be rewritten on every heartbeat.
+local GlueService = {}
 do
-    function DesyncService:Init()
-        self.active = false;
-        self.server = nil;
-        self.serverCFrame = nil;
-        self.client = nil;
-        self.rootPart = nil;
-        self.detachedWelds = {};
-        self.serverPoseApplied = false;
-        self.weaponContainer = nil;
-        self.weaponItem = nil;
-        self.weaponParts = {};
-        self.weaponClientCFrames = {};
-        self.weaponDetachedWelds = {};
-        self.weaponMuzzle = nil;
-        self.weaponAtServer = false;
-        self.stagedShotOrigin = nil;
-        self.target = nil;
-        self.angle = 0;
-        self.speed = 9000;
-        self.voidHidden = false;
-        self.attackRevision = 0;
-        self.fighter = fighter_controller.LocalFighter;
+    local set_hidden_property = sethiddenproperty or sethiddenprop;
+    local PHYSICS_REP_PROPERTY = "PhysicsRepRootPart";
 
-        local ref = camera_controller.Update;
-        local update;
-        update = function(...)
-            if self.active then
-                self:RestoreClientPose();
-            end;
-            return ref(...);
-        end;
-        camera_controller.Update = update;
-
-        trove:Add(elisium_state.RuntimeScheduler:ConnectHeartbeat(LPH_NO_VIRTUALIZE(function(dt)
-            self:Step(dt);
-        end)));
-        trove:Add(function()
-            self:Stop();
-            if camera_controller.Update == update then
-                camera_controller.Update = ref;
-            end;
-        end);
+    function GlueService:Init()
+        self.part = nil;
+        self.connection = nil;
+        self.boundRoot = nil;
+        self.supported = type(set_hidden_property) == "function";
     end;
 
-    function DesyncService:RestoreWeaponJoints()
-        local states = self.weaponDetachedWelds;
-
-        for index = #states, 1, -1 do
-            local state = states[index];
-            local joint = state.instance;
-
-            if state.mode == "Enabled" then
-                pcall(function()
-                    joint.Enabled = state.enabled;
-                end);
-            else
-                pcall(function()
-                    joint.Part0 = state.part0;
-                    joint.Part1 = state.part1;
-                end);
-            end;
-        end;
-
-        table.clear(states);
+    function GlueService:IsSupported()
+        return self.supported == true;
     end;
 
-    function DesyncService:RestoreWeaponClientPose()
-        if not self.weaponAtServer then
+    function GlueService:Write(root, part)
+        if typeof(root) ~= "Instance" or not root.Parent then
+            return false;
+        end;
+        return (pcall(set_hidden_property, root, PHYSICS_REP_PROPERTY, part));
+    end;
+
+    function GlueService:Step()
+        local root = runtime_cache.root;
+
+        if self.boundRoot and self.boundRoot ~= root then
+            self:Write(self.boundRoot, nil);
+            self.boundRoot = nil;
+        end;
+
+        if typeof(root) ~= "Instance" or not root.Parent then
             return;
         end;
 
-        local parts = self.weaponParts;
-        local clientCFrames = self.weaponClientCFrames;
-        for index = 1, #parts do
-            local part = parts[index];
-            local clientCFrame = clientCFrames[index];
-            if part.Parent and clientCFrame then
-                part.CFrame = clientCFrame;
+        local part = self.part;
+        if part and not part.Parent then
+            part = nil;
+            self.part = nil;
+        end;
+
+        if not part then
+            if self.boundRoot then
+                self:Write(root, nil);
+                self.boundRoot = nil;
             end;
+            return;
         end;
-        self.weaponAtServer = false;
+
+        self.boundRoot = root;
+        self:Write(root, part);
     end;
 
-    function DesyncService:ClearWeapon()
-        self:RestoreWeaponClientPose();
-        self:RestoreWeaponJoints();
-        table.clear(self.weaponParts);
-        table.clear(self.weaponClientCFrames);
-        self.weaponContainer = nil;
-        self.weaponItem = nil;
-        self.weaponMuzzle = nil;
-        self.weaponAnchorIndex = nil;
-    end;
-
-    function DesyncService:ResolveWeaponContainer(item)
-        local viewmodels = workspace:FindFirstChild("ViewModels");
-        if not viewmodels or not item then
-            return nil;
-        end;
-
-        local itemName;
-        local infoName;
-        pcall(function()
-            itemName = item.Name;
-            infoName = item.Info and item.Info.Name;
-        end);
-
-        local prefix = local_player.Name .. " - ";
-        local prefixLength = #prefix;
-        local fallback;
-        local fallbackCount = 0;
-        local itemNameLower = type(itemName) == "string" and string.lower(itemName) or nil;
-        local infoNameLower = type(infoName) == "string" and string.lower(infoName) or nil;
-
-        for _, child in viewmodels:GetChildren() do
-            local childName = child.Name;
-            if child ~= first_person and string.sub(childName, 1, prefixLength) == prefix then
-                fallback = child;
-                fallbackCount += 1;
-
-                local childNameLower = string.lower(childName);
-                if (itemNameLower and string.find(childNameLower, itemNameLower, 1, true))
-                    or (infoNameLower and string.find(childNameLower, infoNameLower, 1, true))
-                then
-                    return child;
-                end;
-            end;
-        end;
-
-        return fallbackCount == 1 and fallback or nil;
-    end;
-
-    function DesyncService:BindWeapon(item)
-        if self.weaponItem == item
-            and self.weaponContainer
-            and self.weaponContainer.Parent
-            and #self.weaponParts > 0
-        then
-            return true;
-        end;
-
-        local container = self:ResolveWeaponContainer(item);
-        self:ClearWeapon();
-        if not container then
+    -- The connected part must be something the server keeps replicating, i.e. a
+    -- live BasePart. Passing nil is the documented "no connection" state.
+    function GlueService:Attach(part)
+        if typeof(part) ~= "Instance" or not part:IsA("BasePart") or not part.Parent then
+            self:Detach();
             return false;
         end;
 
-        local parts = self.weaponParts;
-        local partSet = {};
-        if container:IsA("BasePart") then
-            parts[1] = container;
-            partSet[container] = true;
-        end;
-        for _, descendant in container:GetDescendants() do
-            if descendant:IsA("BasePart") then
-                parts[#parts + 1] = descendant;
-                partSet[descendant] = true;
-            elseif descendant:IsA("Attachment") then
-                local name = string.lower(descendant.Name);
-                if not self.weaponMuzzle
-                    and (name == "muzzle" or string.find(name, "muzzle", 1, true))
-                then
-                    self.weaponMuzzle = descendant;
-                end;
-            end;
-        end;
-        if #parts == 0 then
-            self:ClearWeapon();
+        if not self:IsSupported() then
             return false;
         end;
 
-        local anchor;
-        if container:IsA("Model") then
-            anchor = container.PrimaryPart;
-        end;
-        if not anchor or not partSet[anchor] then
-            for index = 1, #parts do
-                local part = parts[index];
-                if part.Name == "RootPart"
-                    or part.Name == "Handle"
-                    or part.Name == "Body"
-                    or part.Name == "Primary"
-                then
-                    anchor = part;
-                    break;
-                end;
-            end;
-        end;
-        anchor = anchor or parts[1];
+        self.part = part;
 
-        for index = 1, #parts do
-            if parts[index] == anchor then
-                self.weaponAnchorIndex = index;
-                break;
-            end;
+        if not self.connection then
+            self.connection = elisium_state.RuntimeScheduler:ConnectHeartbeat(LPH_NO_VIRTUALIZE(function()
+                GlueService:Step();
+            end));
         end;
 
-        local seen = {};
-        local detached = self.weaponDetachedWelds;
-        local function detach(joint)
-            if seen[joint]
-                or not (
-                    joint:IsA("WeldConstraint")
-                    or joint:IsA("JointInstance")
-                )
-            then
-                return;
-            end;
+        self:Step();
+        return self.boundRoot ~= nil;
+    end;
 
-            local part0;
-            local part1;
-            local valid = pcall(function()
-                part0 = joint.Part0;
-                part1 = joint.Part1;
-            end);
-            if not valid then
-                return;
-            end;
+    function GlueService:AttachToPlayer(player)
+        local character = player and player.Character;
+        local root = character and character:FindFirstChild("HumanoidRootPart");
+        return self:Attach(root);
+    end;
 
-            local inside0 = part0 and partSet[part0] == true;
-            local inside1 = part1 and partSet[part1] == true;
-            if inside0 == inside1 then
-                return;
-            end;
-            seen[joint] = true;
-
-            local enabled;
-            local hasEnabled = pcall(function()
-                enabled = joint.Enabled;
-            end);
-            if hasEnabled and enabled then
-                local disabled = pcall(function()
-                    joint.Enabled = false;
-                end);
-                if disabled then
-                    detached[#detached + 1] = {
-                        instance = joint;
-                        mode = "Enabled";
-                        enabled = enabled;
-                    };
-                    return;
-                end;
-            elseif hasEnabled then
-                return;
-            end;
-
-            local disconnected = pcall(function()
-                joint.Part0 = nil;
-                joint.Part1 = nil;
-            end);
-            if disconnected then
-                detached[#detached + 1] = {
-                    instance = joint;
-                    mode = "Parts";
-                    part0 = part0;
-                    part1 = part1;
-                };
-            end;
+    function GlueService:Detach()
+        if self.connection then
+            self.connection:Disconnect();
+            self.connection = nil;
         end;
 
-        for index = 1, #parts do
-            local joints;
-            pcall(function()
-                joints = parts[index]:GetJoints();
-            end);
-            if joints then
-                for _, joint in joints do
-                    detach(joint);
-                end;
-            end;
+        self.part = nil;
+
+        local root = self.boundRoot or runtime_cache.root;
+        if root then
+            self:Write(root, nil);
         end;
-        for _, descendant in container:GetDescendants() do
-            detach(descendant);
+        self.boundRoot = nil;
+    end;
+
+    GlueService:Init();
+    trove:Add(function()
+        GlueService:Detach();
+    end);
+end;
+
+-- server sided hitscan, glue connection only.
+-- Because the glue puts our replicated root on top of the victim, the server
+-- already believes we are touching them; the only fields it still reads are the
+-- reported hit part and the impact in that part's object space. The eye and ray
+-- origins are pushed far outside of the map so the range and line-of-sight
+-- checks that would normally reject the shot fall through instead of failing.
+-- Without a live glue connection this payload registers nothing.
+local HitscanService = {}
+do
+    local KEY0, KEY1, KEY2, KEY3 = utf8.char(0), utf8.char(1), utf8.char(2), utf8.char(3);
+    local KEY4, KEY5 = utf8.char(4), utf8.char(5);
+
+    local function encoded(x, y, z, rx, ry, rz)
+        return {
+            [KEY0] = x,
+            [KEY1] = y,
+            [KEY2] = z,
+            [KEY3] = rx,
+            [KEY4] = ry,
+            [KEY5] = rz,
+        };
+    end;
+
+    local function eye_origin()
+        return encoded(-9e37, 0, 0, -1.57, 3.141, 3.141);
+    end;
+
+    local function ray_origin()
+        return encoded(0, -90000000, 0, -1.57, 3.141, 3.141);
+    end;
+
+    local function object_space_impact()
+        return encoded(0, 1, 0, 0, 0, 0);
+    end;
+
+    function HitscanService:IsHitPart(hit_part)
+        return typeof(hit_part) == "Instance"
+            and hit_part:IsA("BasePart")
+            and hit_part.Parent ~= nil;
+    end;
+
+    function HitscanService:CameraData(hit_part)
+        return {
+            [KEY0] = eye_origin(),
+            [KEY1] = ray_origin(),
+            [KEY2] = hit_part,
+            [KEY3] = object_space_impact(),
+        };
+    end;
+
+    -- Overwrite an existing camera data table in place, for the paths where the
+    -- game builds the table itself and we only get to edit it before it is sent.
+    function HitscanService:Apply(camera_data, hit_part)
+        if type(camera_data) ~= "table" or not self:IsHitPart(hit_part) then
+            return false;
         end;
 
-        self.weaponContainer = container;
-        self.weaponItem = item;
+        camera_data[KEY0] = eye_origin();
+        camera_data[KEY1] = ray_origin();
+        camera_data[KEY2] = hit_part;
+        camera_data[KEY3] = object_space_impact();
         return true;
     end;
 
-    function DesyncService:StageWeapon(item, serverCFrame)
-        if typeof(serverCFrame) ~= "CFrame" or not self:BindWeapon(item) then
-            return nil;
-        end;
-
-        self:RestoreWeaponClientPose();
-
-        local parts = self.weaponParts;
-        local clientCFrames = self.weaponClientCFrames;
-        for index = 1, #parts do
-            local part = parts[index];
-            if not part.Parent then
-                self:ClearWeapon();
-                return nil;
-            end;
-            clientCFrames[index] = part.CFrame;
-        end;
-
-        local anchorIndex = self.weaponAnchorIndex or 1;
-        local anchorCFrame = clientCFrames[anchorIndex];
-        if not anchorCFrame then
-            return nil;
-        end;
-
-        local offset = serverCFrame * anchorCFrame:Inverse();
-        for index = 1, #parts do
-            parts[index].CFrame = offset * clientCFrames[index];
-        end;
-        self.weaponAtServer = true;
-
-        local muzzle = self.weaponMuzzle;
-        if muzzle and muzzle.Parent then
-            return muzzle.WorldPosition;
-        end;
-        return parts[anchorIndex].Position;
-    end;
-
-    function DesyncService:RestoreClientPose()
-        if self.client and self.rootPart and self.rootPart.Parent then
-            self.rootPart.CFrame = self.client;
-        end;
-        self:RestoreWeaponClientPose();
-        self.serverPoseApplied = false;
-    end;
-
-    function DesyncService:GetShotOrigin()
-        if self.weaponAtServer and typeof(self.stagedShotOrigin) == "Vector3" then
-            return self.stagedShotOrigin;
-        end;
-        local muzzle = self.weaponMuzzle;
-        if self.weaponAtServer and muzzle and muzzle.Parent then
-            return muzzle.WorldPosition;
-        end;
-        return self.server;
-    end;
-
-    function DesyncService:RestoreRootWelds()
-        local detachedWelds = self.detachedWelds;
-        self.detachedWelds = {};
-
-        for index = #detachedWelds, 1, -1 do
-            local state = detachedWelds[index];
-            local weld = state.instance;
-
-            if state.mode == "Enabled" then
-                pcall(function()
-                    weld.Enabled = state.enabled;
-                end);
-            else
-                pcall(function()
-                    weld.Part0 = state.part0;
-                    weld.Part1 = state.part1;
-                end);
-            end;
-        end;
-    end;
-
-    function DesyncService:DetachRootWelds(root)
-        self:RestoreRootWelds();
-
-        local seen = {};
-        local function detach(instance)
-            if seen[instance]
-                or not (
-                    instance:IsA("WeldConstraint")
-                    or instance:IsA("JointInstance")
-                )
-            then
-                return;
-            end;
-
-            local part0;
-            local part1;
-            local valid = pcall(function()
-                part0 = instance.Part0;
-                part1 = instance.Part1;
-            end);
-            if not valid or (part0 ~= root and part1 ~= root) then
-                return;
-            end;
-
-            seen[instance] = true;
-
-            local enabled;
-            local hasEnabled = pcall(function()
-                enabled = instance.Enabled;
-            end);
-            if hasEnabled and enabled then
-                local disabled = pcall(function()
-                    instance.Enabled = false;
-                end);
-                if disabled then
-                    self.detachedWelds[#self.detachedWelds + 1] = {
-                        instance = instance;
-                        mode = "Enabled";
-                        enabled = enabled;
-                    };
-                    return;
-                end;
-            elseif hasEnabled then
-                return;
-            end;
-
-            local detached = pcall(function()
-                instance.Part0 = nil;
-                instance.Part1 = nil;
-            end);
-            if detached then
-                self.detachedWelds[#self.detachedWelds + 1] = {
-                    instance = instance;
-                    mode = "Parts";
-                    part0 = part0;
-                    part1 = part1;
-                };
-            end;
-        end;
-
-        local joints;
-        pcall(function()
-            joints = root:GetJoints();
-        end);
-        if joints then
-            for _, joint in joints do
-                detach(joint);
-            end;
-        end;
-
-        local character = local_player.Character;
-        if character then
-            for _, descendant in character:GetDescendants() do
-                detach(descendant);
-            end;
-        end;
-
-        for _, descendant in root:GetDescendants() do
-            detach(descendant);
-        end;
-
-        local rootParent = root.Parent;
-        if rootParent
-            and rootParent ~= character
-            and rootParent ~= workspace
-            and rootParent ~= game
-        then
-            for _, descendant in rootParent:GetDescendants() do
-                detach(descendant);
-            end;
-        end;
-    end;
-
-    function DesyncService:SetVoidHidden(enabled)
-        enabled = enabled == true;
-        if self.voidHidden == enabled then
+    function HitscanService:Fire(item, hit_part)
+        if not item or not self:IsHitPart(hit_part) then
             return false;
         end;
 
-        self.voidHidden = enabled;
-        self.server = nil;
-        self.serverCFrame = nil;
-        return true;
-    end;
-
-    function DesyncService:Start(target)
-        local fighter = fighter_controller.LocalFighter;
-        local root = fighter and fighter.Entity and fighter.Entity.RootPart;
-        if not local_player.Character or not root or not root:IsA("BasePart") then
-            return;
+        local object_id;
+        if not pcall(function()
+            object_id = item:Get("ObjectID");
+        end) or object_id == nil then
+            return false;
         end;
 
-        if self.active and self.target == target and self.rootPart == root then
-            return;
-        end;
-        if self.active then
-            self:Stop();
-        end;
-
-        self.fighter = fighter;
-        self.rootPart = root;
-        self.client = root.CFrame;
-        self:DetachRootWelds(root);
-        self.active = true;
-        self.target = target;
-        self.serverPoseApplied = false;
-        self.stagedShotOrigin = nil;
-    end;
-
-    function DesyncService:Step()
-        if not self.active then
-            return;
-        end;
-
-        local target = self.target;
-        local root = self.rootPart;
-        if not target
-            or not target.Character
-            or not target.Character:FindFirstChild("HumanoidRootPart")
-            or not self.fighter
-            or not self.fighter.Entity
-            or self.fighter.Entity.RootPart ~= root
-            or not root
-            or not root.Parent
-        then
-            self:Stop();
-            return;
-        end;
-
-        if not self.serverPoseApplied then
-            self.client = root.CFrame;
-        end;
-
-        if self.voidHidden then
-            self:RestoreWeaponClientPose();
-            self.stagedShotOrigin = nil;
-            self.serverCFrame = self.client + VOID_SPAM_OFFSET;
-            self.server = self.serverCFrame.Position;
-            root.CFrame = self.serverCFrame;
-            self.serverPoseApplied = true;
-            return;
-        end;
-
-        local item = self.fighter.EquippedItem;
-        if not item then
-            self:RestoreWeaponClientPose();
-            self.stagedShotOrigin = nil;
-            return;
-        end;
-
-        local targetRoot = target.Character.HumanoidRootPart;
-        local targetPosition = targetRoot.Position;
-
-        if is_deflecting(target) or has_riot(target) then
-            self:RestoreWeaponClientPose();
-            self.stagedShotOrigin = nil;
-            self.server = Vector3.new(0, 2^26, 0);
-            self.serverCFrame = nil;
-            return;
-        end;
-
-        local isSlingshot = ProjectileAimService:IsSlingshot(item);
-        if item.Name == "Knife" then
-            self.server = targetRoot.CFrame:PointToWorldSpace(Vector3.new(0, 0, 2.25));
-            self.serverCFrame = CFrame.new(self.server) * (targetRoot.CFrame - targetPosition);
-        elseif isSlingshot then
-            self.server = self.client.Position;
-            self.serverCFrame = self.client;
-        else
-            self.server = targetPosition + Vector3.new(ELI.ragebot.x, ELI.ragebot.y, ELI.ragebot.z);
-            self.serverCFrame = CFrame.new(self.server);
-        end;
-
-        if isSlingshot or item.Name == "Knife" then
-            self:RestoreWeaponClientPose();
-            self.stagedShotOrigin = nil;
-        else
-            local head = target.Character:FindFirstChild("HitboxHead")
-                or target.Character:FindFirstChild("HitboxHead", true)
-                or target.Character:FindFirstChild("Head")
-                or target.Character:FindFirstChild("Head", true);
-            local aimPosition = head and head:IsA("BasePart") and head.Position or targetPosition;
-            local origin = self.serverCFrame.Position;
-            if (aimPosition - origin).Magnitude <= 0.01 then
-                aimPosition += targetRoot.CFrame.LookVector;
-            end;
-            self.stagedShotOrigin = self:StageWeapon(
-                item,
-                CFrame.lookAt(origin, aimPosition)
+        return (pcall(function()
+            replicated_storage.Remotes.Replication.Fighter.UseItem:FireServer(
+                object_id,
+                enum_lib:ToEnum('StartShooting'),
+                {
+                    [KEY1] = self:CameraData(hit_part),
+                },
+                nil
             );
+        end));
+    end;
+end
+
+-- The gun hooks are installed further up the file, before these two locals
+-- exist, so they reach them through the shared state table instead.
+elisium_state.GlueService = GlueService;
+elisium_state.HitscanService = HitscanService;
+
+-- Silent aim runs off the same connection. Nothing decides when the player
+-- shoots, so the connection has to already be live on whoever is inside the fov
+-- by the time the shot goes out. The ragebot owns the connection whenever it is
+-- running, so this yields to it.
+do
+    local function release()
+        if GlueService.part then
+            GlueService:Detach();
+        end;
+    end;
+
+    trove:Add(elisium_state.RuntimeScheduler:ConnectHeartbeat(LPH_NO_VIRTUALIZE(function()
+        if ELI.ragebot.enable then
+            return;
         end;
 
-        self.attackRevision += 1;
-        root.CFrame = self.serverCFrame;
-        self.serverPoseApplied = true;
-    end;
+        if not ELI.silent_aim.enable or ELI.silent_aim.method == "raycast" then
+            return release();
+        end;
 
-    function DesyncService:Stop()
-        self:RestoreClientPose();
-        self:ClearWeapon();
-        self:RestoreRootWelds();
-        self.active = false;
-        self.server = nil;
-        self.serverCFrame = nil;
-        self.client = nil;
-        self.rootPart = nil;
-        self.target = nil;
-        self.voidHidden = false;
-        self.serverPoseApplied = false;
-        self.stagedShotOrigin = nil;
-    end;
+        local target = getclosest();
+        if not target then
+            return release();
+        end;
 
-    DesyncService:Init();
-end
+        GlueService:AttachToPlayer(target);
+    end)));
+
+    trove:Add(release);
+end;
 
 do
     local POOL_SIZE = 32;
@@ -23589,59 +23229,36 @@ do
         self.lastShot = os.clock();
         self.connection = nil;
         self.nextWeaponSwitch = 0;
-        self.voidPhase = "attack";
-        self.voidPhaseUntil = 0;
-        self.voidAttackRevision = DesyncService.attackRevision or 0;
+        self.glueTarget = nil;
         self.target = nil;
         self.targetAccumulator = 0;
         self.targetInterval = 1 / 30;
         self.targetReady = false;
     end;
 
-    function RagebotService:ResetVoidSpam()
-        self.voidPhase = "attack";
-        self.voidPhaseUntil = 0;
-        self.voidAttackRevision = DesyncService.attackRevision or 0;
+    -- Everything the ragebot does is routed through the glue connection, so the
+    -- connection is kept alive for as long as a target is held and dropped the
+    -- moment the target goes away.
+    function RagebotService:Glue(target)
+        if not target then
+            return self:Unglue();
+        end;
+
+        if not GlueService:AttachToPlayer(target) then
+            self.glueTarget = nil;
+            return false;
+        end;
+
+        self.glueTarget = target;
+        return true;
     end;
 
-    function RagebotService:IsVoidAttackWindow()
-        if not ELI.ragebot.void_spam then
-            self:ResetVoidSpam();
-            return true;
+    function RagebotService:Unglue()
+        if self.glueTarget or GlueService.part then
+            GlueService:Detach();
         end;
-
-        local now = os.clock();
-        local hide_time = math.clamp(tonumber(ELI.ragebot.void_hide_time) or 0.01, 0.01, 1);
-        local attack_time = math.clamp(tonumber(ELI.ragebot.void_attack_time) or 0.1, 0.01, 1);
-
-        if self.voidPhase == "hide" then
-            if now >= self.voidPhaseUntil then
-                self.voidPhase = "attack";
-                self.voidPhaseUntil = 0;
-                self.voidAttackRevision = DesyncService.attackRevision or 0;
-                return true;
-            end;
-            return false;
-        end;
-
-        if self.voidPhaseUntil == 0 then
-            if DesyncService.active
-                and not DesyncService.voidHidden
-                and DesyncService.server
-                and (DesyncService.attackRevision or 0) ~= self.voidAttackRevision
-            then
-                self.voidPhaseUntil = now + attack_time;
-            end;
-            return true;
-        end;
-
-        if now >= self.voidPhaseUntil then
-            self.voidPhase = "hide";
-            self.voidPhaseUntil = now + hide_time;
-            return false;
-        end;
-
-        return true;
+        self.glueTarget = nil;
+        return false;
     end;
 
     function RagebotService:IsValid(player, environmentId, teamId)
@@ -23784,7 +23401,7 @@ do
                     and candidate_ammo > 0
                 then
                     self.nextWeaponSwitch = now + 0.35;
-                    DesyncService:Stop();
+                    self:Unglue();
                     return request_auto_equip(fighter, candidate);
                 end;
             end;
@@ -23811,19 +23428,26 @@ do
         if not character or not character:FindFirstChild('HumanoidRootPart') then return end;
 
         local is_slingshot = ProjectileAimService:IsSlingshot(item);
-        local relocatedOrigin = DesyncService.active and DesyncService:GetShotOrigin() or nil;
-        local shootPos = is_slingshot
-            and camera.CFrame.Position
-            or relocatedOrigin
-            or character.HumanoidRootPart.Position;
+
+        -- Slingshots are the one weapon the server actually simulates as a
+        -- projectile, so the glue payload has nothing to register against; the
+        -- connection is dropped and the arc is solved client side as before.
+        if is_slingshot then
+            self:Unglue();
+            return self:FireProjectile(target, item, head);
+        end;
+
+        -- Hitscan weapons and the knife both need the glue connection live
+        -- before the shot leaves, otherwise the server drops it.
+        if not self:Glue(target) then return end;
 
         if item.Name == "Knife" then
             local target_root = target.Character:FindFirstChild("HumanoidRootPart");
             if not target_root then return end;
 
+            -- Glued to the victim we are already inside stabbing range, so the
+            -- backstab only has to report the camera sitting behind them.
             local backstab_position = target_root.CFrame:PointToWorldSpace(Vector3.new(0, 0, 2.25));
-            local target_rotation = target_root.CFrame - target_root.Position;
-            local backstab_root_cframe = CFrame.new(backstab_position) * target_rotation;
             local camera_height = math.clamp(
                 camera.CFrame.Position.Y - character.HumanoidRootPart.Position.Y,
                 1,
@@ -23831,12 +23455,6 @@ do
             );
             local backstab_camera_position = backstab_position + Vector3.new(0, camera_height, 0);
             local backstab_camera_cframe = CFrame.lookAt(backstab_camera_position, head.Position);
-
-            DesyncService.server = backstab_position;
-            DesyncService.serverCFrame = backstab_root_cframe;
-            if fighter.Entity and fighter.Entity.RootPart then
-                fighter.Entity.RootPart.CFrame = backstab_root_cframe;
-            end;
 
             elisium_state.ragebotKnifeAim = {
                 hitPart = head,
@@ -23852,34 +23470,29 @@ do
             return;
         end;
 
+        HitscanService:Fire(item, head);
+    end;
+
+    function RagebotService:FireProjectile(target, item, head)
         local aimPos = head.Position;
-        local target_root = target.Character:FindFirstChild('HumanoidRootPart');
+        local shootPos = camera.CFrame.Position;
 
-        if not is_slingshot and ELI.ragebot.prediction and target_root then
-            local ping = 0.05;
-            pcall(function() ping = local_player:GetNetworkPing() end);
-            local lead = math.clamp(ping, 0, 0.4) * (ELI.ragebot.prediction_amount or 1);
-            aimPos = aimPos + target_root.AssemblyLinearVelocity * lead;
+        local shot_data = {
+            target = target,
+            hitPart = head,
+            aimPosition = aimPos,
+            origin = shootPos,
+            targetAcceleration = PredictionService.target == target
+                and PredictionService.acceleration
+                or Vector3.zero,
+            t = os.clock(),
+        };
+        if not ProjectileAimService:RefreshSlingshotShot(item, shot_data, shootPos) then
+            return;
         end;
-
-        if is_slingshot then
-            local shot_data = {
-                target = target,
-                hitPart = head,
-                aimPosition = aimPos,
-                origin = shootPos,
-                targetAcceleration = PredictionService.target == target
-                    and PredictionService.acceleration
-                    or Vector3.zero,
-                t = os.clock(),
-            };
-            if not ProjectileAimService:RefreshSlingshotShot(item, shot_data, shootPos) then
-                return;
-            end;
-            head = shot_data.hitPart;
-            aimPos = shot_data.aimPosition;
-            shootPos = shot_data.origin;
-        end;
+        head = shot_data.hitPart;
+        aimPos = shot_data.aimPosition;
+        shootPos = shot_data.origin;
 
         local camera_data = {};
         if not ProjectileAimService:ApplyCameraData(
@@ -23887,21 +23500,25 @@ do
             shootPos,
             head,
             aimPos,
-            is_slingshot,
-            is_slingshot and viewmodel_muzzle_world() or relocatedOrigin,
-            not is_slingshot
+            true,
+            viewmodel_muzzle_world()
         ) then
             return;
         end;
 
-        local data = {
-            [utf8.char(1)] = camera_data,
-        };
+        local object_id;
+        if not pcall(function()
+            object_id = item:Get('ObjectID');
+        end) or object_id == nil then
+            return;
+        end;
 
         replicated_storage.Remotes.Replication.Fighter.UseItem:FireServer(
-            item:Get('ObjectID'),
+            object_id,
             enum_lib:ToEnum('StartShooting'),
-            data,
+            {
+                [utf8.char(1)] = camera_data,
+            },
             nil
         );
     end;
@@ -23909,7 +23526,13 @@ do
     function RagebotService:Start()
         if self.connection then return end;
 
-        self:ResetVoidSpam();
+        if not GlueService:IsSupported() then
+            elisiumNotify({
+                Title = "Elisium",
+                Message = "ragebot needs an executor with sethiddenproperty (glue connection)",
+            }, 6);
+        end;
+
         self.target = nil;
         self.targetAccumulator = 0;
         self.targetReady = false;
@@ -23937,21 +23560,21 @@ do
             PredictionService.enabled = ELI.ragebot.prediction;
             PredictionService.multiplier = ELI.ragebot.prediction_amount or 1;
             PredictionService:Update(target);
-            if not target then DesyncService:Stop() return end;
+            if not target then self:Unglue() return end;
 
             local fighter = fighter_controller.LocalFighter;
-            if not fighter then DesyncService:Stop() return end;
+            if not fighter then self:Unglue() return end;
 
             local item = fighter.EquippedItem;
-            if not item then DesyncService:Stop() return end;
+            if not item then self:Unglue() return end;
 
             local target_fighter = fighter_controller:GetFighter(target);
-            if not target_fighter then DesyncService:Stop() return end;
+            if not target_fighter then self:Unglue() return end;
 
             local viewmodel = item.ViewModel;
-            if not viewmodel then DesyncService:Stop() return end;
+            if not viewmodel then self:Unglue() return end;
             local target_entity = target_fighter.Entity;
-            if not target_entity or target_entity:Get('IsInvincible') then DesyncService:Stop() return end;
+            if not target_entity or target_entity:Get('IsInvincible') then self:Unglue() return end;
 
             local is_knife = item.Name == "Knife";
             local ammo = not is_knife and self:GetItemAmmo(item) or nil;
@@ -23963,13 +23586,12 @@ do
             elisium_state.ragebotTarget = target;
             elisium_state.ragebotTargetTime = os.clock();
 
-            local void_attack_window = self:IsVoidAttackWindow();
-            DesyncService:Start(target);
-            DesyncService:SetVoidHidden(not void_attack_window);
-            if not void_attack_window
-                or (ELI.ragebot.void_spam and self.voidPhaseUntil == 0)
-            then
-                return
+            -- Hold the connection between shots as well: the client keeps trying
+            -- to break it, and a shot fired on a frame where it lapsed is lost.
+            if ProjectileAimService:IsSlingshot(item) then
+                self:Unglue();
+            else
+                self:Glue(target);
             end;
 
             local can_attack = is_knife or (type(ammo) == "number" and ammo > 0);
@@ -23989,10 +23611,8 @@ do
 
                 if not target.Character then return end;
 
-                if DesyncService.server and DesyncService.serverPoseApplied then
-                    self.lastShot = os.clock();
-                    self:FireWeapon(target);
-                end;
+                self.lastShot = os.clock();
+                self:FireWeapon(target);
             elseif not is_knife then
                 if not viewmodel:IsAnimationPlaying('Reload') then
                     setthreadidentity(2);
@@ -24012,13 +23632,12 @@ do
         self.target = nil;
         self.targetAccumulator = 0;
         self.targetReady = false;
-        self:ResetVoidSpam();
         elisium_state.ragebotKnifeAim = nil;
         elisium_state.ragebotTarget = nil;
         elisium_state.ragebotTargetTime = 0;
         PredictionService.enabled = false;
         PredictionService:Update(nil);
-        DesyncService:Stop();
+        self:Unglue();
     end;
 
     RagebotService:Init();
@@ -24289,8 +23908,6 @@ do
                         else
                             indicatorText = string.format("%s: stabbing %s...", prefix, name);
                         end;
-                    elseif ELI.ragebot.void_spam then
-                        indicatorText = string.format("%s: killing %s with void spam...", prefix, name);
                     else
                         indicatorText = string.format("%s: killing %s...", prefix, name);
                     end;
@@ -24419,48 +24036,6 @@ local ragebot_tab = Tabs.Sections.combat_ragebot do
         end
     });
 
-    ragebot_tab:AddToggle('ragebot_void_spam', {
-        Text = 'void spam',
-        Default = false,
-        Callback = function(v)
-            ELI.ragebot.void_spam = v;
-            RagebotService:ResetVoidSpam();
-            if not v then
-                DesyncService:SetVoidHidden(false);
-            end;
-            if Options and Options.ragebot_void_hide_time then
-                Options.ragebot_void_hide_time:SetVisible(v);
-            end;
-            if Options and Options.ragebot_void_attack_time then
-                Options.ragebot_void_attack_time:SetVisible(v);
-            end;
-        end
-    });
-
-    ragebot_tab:AddSlider('ragebot_void_hide_time', {
-        Text = 'hide time',
-        Default = 0.01,
-        Min = 0.01,
-        Max = 1,
-        Rounding = 2,
-        Visible = false,
-        Callback = function(v)
-            ELI.ragebot.void_hide_time = v;
-        end
-    });
-
-    ragebot_tab:AddSlider('ragebot_void_attack_time', {
-        Text = 'attack time',
-        Default = 0.1,
-        Min = 0.01,
-        Max = 1,
-        Rounding = 2,
-        Visible = false,
-        Callback = function(v)
-            ELI.ragebot.void_attack_time = v;
-        end
-    });
-
     ragebot_tab:AddToggle('ragebot_ffa_mode', {
         Text = 'ffa mode',
         Default = false,
@@ -24469,42 +24044,10 @@ local ragebot_tab = Tabs.Sections.combat_ragebot do
         end
     });
 
-    ragebot_tab:AddSlider('ragebot_x', {
-        Text = 'x offset',
-        Default = 7,
-        Min = 1,
-        Max = 10,
-        Rounding = 1,
-        Callback = function(v)
-            ELI.ragebot.x = v;
-        end
-    });
-
-    ragebot_tab:AddSlider('ragebot_y', {
-        Text = 'y offset',
-        Default = 7,
-        Min = 1,
-        Max = 10,
-        Rounding = 1,
-        Callback = function(v)
-            ELI.ragebot.y = v;
-        end
-    });
-
-    ragebot_tab:AddSlider('ragebot_z', {
-        Text = 'z offset',
-        Default = 7,
-        Min = 1,
-        Max = 10,
-        Rounding = 1,
-        Callback = function(v)
-            ELI.ragebot.z = v;
-        end
-    });
-
     ragebot_tab:AddToggle('ragebot_prediction', {
         Text = 'prediction',
         Default = true,
+        Tooltip = 'only affects projectile weapons; glued hitscan shots need no lead',
         Callback = function(v)
             ELI.ragebot.prediction = v;
             Options.ragebot_prediction_amount:SetVisible(v);
